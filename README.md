@@ -8,7 +8,8 @@ Talk to an [OpenMausBot](https://github.com/milind-soni/OpenMausBot) bot over Wh
 - Only numbers on the `ALLOWED_NUMBERS` list get an answer. Everyone else is ignored.
 - In groups the bot only answers messages that start with the trigger word (`GROUP_TRIGGER`, for example `@bot`) or with an @-mention.
 - Files the bot attaches (PDF, image) arrive as files in the chat: at most 8 per reply, 15 MB each.
-- `/nieuw` starts a fresh conversation (change it with `RESET_COMMAND`).
+- `/new` starts a fresh conversation (change it with `RESET_COMMAND`).
+- The bridge's own messages (errors, "new conversation started") come in English, Dutch, German, French or Spanish: set `BRIDGE_LANG`.
 - Long replies are sent in chunks of 4000 characters. If a reply takes longer than about ten minutes, the bridge points you to the app.
 
 ## Read this first
@@ -59,7 +60,8 @@ Talk to an [OpenMausBot](https://github.com/milind-soni/OpenMausBot) bot over Wh
    | `ALLOWED_NUMBERS` | Allowed numbers, country code without `+`, comma-separated. Empty = nobody |
    | `ALLOW_GROUPS` | `true` to also answer in groups |
    | `GROUP_TRIGGER` | Trigger word in groups, default `@bot` |
-   | `RESET_COMMAND` | Command for a fresh conversation, default `/nieuw` |
+   | `RESET_COMMAND` | Command for a fresh conversation, default `/new` |
+   | `BRIDGE_LANG` | Language of the bridge's own messages: `en` (default), `nl`, `de`, `fr`, `es` |
    | `THREADS_FILE` | Where the chat → conversation mapping is stored |
    | `SESSION_ID` | Name of the WhatsApp session |
 
@@ -77,7 +79,7 @@ Talk to an [OpenMausBot](https://github.com/milind-soni/OpenMausBot) bot over Wh
    journalctl -u openwa-mausbot -f -o cat | grep --line-buffered -v component
    ```
 
-   On success the log prints `✅ WhatsApp verbonden`. Keep the phone online for a few minutes afterwards.
+   On success the log prints `✅ WhatsApp connected`. Keep the phone online for a few minutes afterwards.
 
 7. **Test.** Send a message to the bot number from an allowed number. In a group: add the bot number and start your message with the trigger word.
 
@@ -87,9 +89,15 @@ By default a Bot API conversation is confined: the bot can talk, but has no tool
 
 - the bot works over WhatsApp at its own access level, with its tools;
 - a message counts as your own request;
-- existing conversations keep their old, confined rights: send `/nieuw`, or empty `threads.json` and restart.
+- existing conversations keep their old, confined rights: send `/new`, or empty `threads.json` and restart.
 
 Making a new key clears the mark. From then on, treat the key like your own password.
+
+## Languages
+
+`BRIDGE_LANG` sets the language of the messages the bridge itself sends in WhatsApp: the reset confirmation, errors, and the notes about approvals and attachments. Available: `en`, `nl`, `de`, `fr`, `es`. An unknown value falls back to English. The bot's own replies are not translated; the bot decides its language. Log lines are always English.
+
+To add a language, add a block to `MESSAGES` in `bridge.mjs`; keys you leave out fall back to English.
 
 ## Operations
 
@@ -102,16 +110,15 @@ Making a new key clears the mark. From then on, treat the key like your own pass
 | What you see | Cause |
 |---|---|
 | "Can't link device right now" on the phone | Number too new or too many attempts; wait |
-| No reply, log shows `genegeerd: afzender niet toegestaan` | Number is not in `ALLOWED_NUMBERS` |
-| No reply in a group, log shows `groep genegeerd` | `ALLOW_GROUPS` is off or the message does not start with the trigger |
-| `Bot gaf fout 401` | The key is wrong or was replaced |
-| `Bot gaf fout 403` | Bot API is off, or the conversation was opened with "Acts as me" and the key no longer has that mark |
-| `Kon OpenMausBot niet bereiken` | `OMB_URL` is wrong or the app is down |
+| No reply, log shows `ignored: sender not allowed` | Number is not in `ALLOWED_NUMBERS` |
+| No reply in a group, log shows `group ignored` | `ALLOW_GROUPS` is off or the message does not start with the trigger |
+| "The bot returned error 401" | The key is wrong or was replaced |
+| "The bot returned error 403" | Bot API is off, or the conversation was opened with "Acts as me" and the key no longer has that mark |
+| "Could not reach OpenMausBot" | `OMB_URL` is wrong or the app is down |
 | The bot says it cannot see anything | The conversation is confined: see "Acts as me" |
 
 ## Limitations
 
-- The log lines and the bridge's own WhatsApp messages (errors, "new conversation started") are in Dutch. They are plain strings in `bridge.mjs` if you want to change them.
 - Only text messages reach the bot; photos, voice notes and documents you send are ignored.
 - With an @-mention the bridge cannot tell who was mentioned: a message from an allowed number that starts with a mention of exactly one participant goes to the bot.
 - The bot never messages first; it only answers.
