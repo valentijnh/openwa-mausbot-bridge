@@ -1,0 +1,122 @@
+# openwa-mausbot-bridge
+
+Talk to an [OpenMausBot](https://github.com/milind-soni/OpenMausBot) bot over WhatsApp. This bridge connects a WhatsApp number (through [open-wa](https://github.com/open-wa/wa-automate-nodejs)) to the Bot API of one bot. It is a single Node.js file of about 150 lines.
+
+## What it does
+
+- Every WhatsApp chat gets its own conversation with the bot, so the bot keeps context.
+- Only numbers on the `ALLOWED_NUMBERS` list get an answer. Everyone else is ignored.
+- In groups the bot only answers messages that start with the trigger word (`GROUP_TRIGGER`, for example `@bot`) or with an @-mention.
+- Files the bot attaches (PDF, image) arrive as files in the chat: at most 8 per reply, 15 MB each.
+- `/nieuw` starts a fresh conversation (change it with `RESET_COMMAND`).
+- Long replies are sent in chunks of 4000 characters. If a reply takes longer than about ten minutes, the bridge points you to the app.
+
+## Read this first
+
+- **Unofficial WhatsApp client.** open-wa drives WhatsApp Web in a browser. That is outside WhatsApp's terms and a number can get banned. Use a separate number, not your own.
+- **New numbers.** WhatsApp does not let a fresh account link devices for the first hours to days ("Can't link device right now"). Use the number normally for a while first.
+- **The Bot API key is a password.** Keep it only in the env file on the server (chmod 600), never in git or in a chat.
+- **open-wa has its own licence.** This repository contains only the bridge (MIT). Read open-wa's licence before using it commercially.
+- **Whoever holds an allowed phone controls the bot.** Especially with "Acts as me" (see below), a phone on the list equals access to your bot.
+
+## Requirements
+
+- A server running OpenMausBot with `/hooks/*` reachable (Linux, tested on Ubuntu 24.04).
+- Node.js 20 or newer and Google Chrome (`google-chrome-stable`).
+- A WhatsApp number for the bot and a phone to scan the QR code.
+- About 1.5 GB of free memory for the browser.
+
+## Install
+
+1. **Turn on the Bot API.** In OpenMausBot: the bot → settings → Access → Bot API → "Let apps talk to this bot". Note the bot id from the URL and copy the key (it is shown once).
+
+2. **Code and dependencies**, as root:
+
+   ```bash
+   git clone https://github.com/valentijnh/openwa-mausbot-bridge /opt/openwa-mausbot-bridge
+   cd /opt/openwa-mausbot-bridge && npm ci --omit=dev
+   ```
+
+3. **A dedicated user without sudo**, with a data directory:
+
+   ```bash
+   useradd --system --create-home --home-dir /var/lib/mausbridge --shell /usr/sbin/nologin mausbridge
+   chmod 700 /var/lib/mausbridge
+   ```
+
+4. **Settings.** Copy the example and fill it in:
+
+   ```bash
+   install -m 600 -o root -g root .env.example /etc/mausbridge.env
+   nano /etc/mausbridge.env
+   ```
+
+   | Variable | Meaning |
+   |---|---|
+   | `OMB_URL` | Address of OpenMausBot, without a path |
+   | `OMB_BOT_ID` | Id of the bot |
+   | `OMB_BOT_KEY` | Bot API key |
+   | `ALLOWED_NUMBERS` | Allowed numbers, country code without `+`, comma-separated. Empty = nobody |
+   | `ALLOW_GROUPS` | `true` to also answer in groups |
+   | `GROUP_TRIGGER` | Trigger word in groups, default `@bot` |
+   | `RESET_COMMAND` | Command for a fresh conversation, default `/nieuw` |
+   | `THREADS_FILE` | Where the chat → conversation mapping is stored |
+   | `SESSION_ID` | Name of the WhatsApp session |
+
+5. **Service.** Install the unit and start it:
+
+   ```bash
+   cp deploy/openwa-mausbot.service /etc/systemd/system/
+   systemctl daemon-reload
+   systemctl enable --now openwa-mausbot
+   ```
+
+6. **Scan the QR code.** Follow the log and scan the bottom-most code with the bot number's phone (WhatsApp → Linked devices → Link a device):
+
+   ```bash
+   journalctl -u openwa-mausbot -f -o cat | grep --line-buffered -v component
+   ```
+
+   On success the log prints `✅ WhatsApp verbonden`. Keep the phone online for a few minutes afterwards.
+
+7. **Test.** Send a message to the bot number from an allowed number. In a group: add the bot number and start your message with the trigger word.
+
+## More power: "Acts as me"
+
+By default a Bot API conversation is confined: the bot can talk, but has no tools and cannot see the work in the app. To really work with the bot over WhatsApp, switch on **Acts as me** on the Bot API card. After that:
+
+- the bot works over WhatsApp at its own access level, with its tools;
+- a message counts as your own request;
+- existing conversations keep their old, confined rights: send `/nieuw`, or empty `threads.json` and restart.
+
+Making a new key clears the mark. From then on, treat the key like your own password.
+
+## Operations
+
+- Status and log: `systemctl status openwa-mausbot` and `journalctl -u openwa-mausbot -n 50 -o cat`
+- Restart after changing the env file: `systemctl restart openwa-mausbot`
+- Per message the log shows only the last four digits of the sender and the length, never the content.
+
+## Troubleshooting
+
+| What you see | Cause |
+|---|---|
+| "Can't link device right now" on the phone | Number too new or too many attempts; wait |
+| No reply, log shows `genegeerd: afzender niet toegestaan` | Number is not in `ALLOWED_NUMBERS` |
+| No reply in a group, log shows `groep genegeerd` | `ALLOW_GROUPS` is off or the message does not start with the trigger |
+| `Bot gaf fout 401` | The key is wrong or was replaced |
+| `Bot gaf fout 403` | Bot API is off, or the conversation was opened with "Acts as me" and the key no longer has that mark |
+| `Kon OpenMausBot niet bereiken` | `OMB_URL` is wrong or the app is down |
+| The bot says it cannot see anything | The conversation is confined: see "Acts as me" |
+
+## Limitations
+
+- The log lines and the bridge's own WhatsApp messages (errors, "new conversation started") are in Dutch. They are plain strings in `bridge.mjs` if you want to change them.
+- Only text messages reach the bot; photos, voice notes and documents you send are ignored.
+- With an @-mention the bridge cannot tell who was mentioned: a message from an allowed number that starts with a mention of exactly one participant goes to the bot.
+- The bot never messages first; it only answers.
+- An approval the bot needs in the app has to be given in the app.
+
+## License
+
+MIT, see [LICENSE](LICENSE). open-wa and OpenMausBot have their own licences.

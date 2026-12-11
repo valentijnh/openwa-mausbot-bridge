@@ -1,0 +1,29 @@
+[Unit]
+Description=WhatsApp (open-wa) bridge naar OpenMausBot
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mausbridge
+Group=mausbridge
+WorkingDirectory=/var/lib/mausbridge
+EnvironmentFile=/etc/mausbridge.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node /opt/openwa-mausbot-bridge/bridge.mjs
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/mausbridge
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target
