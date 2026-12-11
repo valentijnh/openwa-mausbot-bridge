@@ -1,7 +1,8 @@
 // WhatsApp (open-wa) <-> OpenMausBot Bot API bridge
 // Every WhatsApp chat gets its own OpenMausBot thread, so the bot remembers the conversation.
 import { create } from "@open-wa/wa-automate";
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, readdirSync, renameSync, mkdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 import "dotenv/config";
 
 const {
@@ -15,6 +16,9 @@ const {
   THREADS_FILE = "./threads.json",
   RESET_COMMAND = "/new",               // starts a new thread for this chat
   BRIDGE_LANG = "en",                   // language of the bridge's own WhatsApp messages: en, nl, de, fr, es
+  OUTBOX_DIR = "",                      // optional: folder the bot writes .txt files to; each one is sent as a message
+  OUTBOX_TO = "",                       // chat ids for outbox messages (e.g. 31612345678@c.us or 1203...@g.us); empty = all ALLOWED_NUMBERS
+  OUTBOX_MAX_PER_HOUR = "10",           // safety limit on outbox messages
 } = process.env;
 
 if (!OMB_BOT_ID || !OMB_BOT_KEY) {
@@ -221,3 +225,43 @@ client.onMessage((msg) => {
     await sendFiles(chatId);
   });
 });
+
+// Outbox: lets the bot start a conversation. Any .txt file dropped in OUTBOX_DIR is sent to OUTBOX_TO
+// and then moved to OUTBOX_DIR/sent (or /failed). Only fixed recipients, never an address from the file.
+if (OUTBOX_DIR) {
+  const to = (OUTBOX_TO ? OUTBOX_TO.split(",") : [...allowed].map((n) => `${n}@c.us`)).map((x) => x.trim()).filter(Boolean);
+  const maxPerHour = Number(OUTBOX_MAX_PER_HOUR) || 10;
+  const sentAt = [];
+  const move = (name, dir) => {
+    try { mkdirSync(join(OUTBOX_DIR, dir), { recursive: true }); renameSync(join(OUTBOX_DIR, name), join(OUTBOX_DIR, dir, `${Date.now()}-${name}`)); }
+    catch (e) { console.log(`outbox: could not move ${name}: ${e.message}`); }
+  };
+  let busy = false;
+  setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const names = readdirSync(OUTBOX_DIR).filter((n) => n.endsWith(".txt")).sort();
+      for (const name of names) {
+        const path = join(OUTBOX_DIR, name);
+        const st = statSync(path);
+        if (!st.isFile() || Date.now() - st.mtimeMs < 5000) continue;      // still being written
+        while (sentAt.length && Date.now() - sentAt[0] > 3600_000) sentAt.shift();
+        if (sentAt.length >= maxPerHour) { console.log("outbox: hourly limit reached, waiting"); break; }
+        const text = st.size > 20_000 ? "" : readFileSync(path, "utf8").trim();
+        if (!text) { move(name, "failed"); continue; }
+        try {
+          for (const chatId of to) for (const part of chunks(text)) await client.sendText(chatId, part);
+          sentAt.push(Date.now());
+          console.log(`outbox: sent ${name} (${text.length} chars) to ${to.length} chat(s)`);
+          move(name, "sent");
+        } catch (e) {
+          console.log(`outbox: sending ${name} failed: ${e.message}`);
+          move(name, "failed");
+        }
+      }
+    } catch (e) { console.log(`outbox: ${e.message}`); }
+    busy = false;
+  }, 30_000);
+  console.log(`outbox on: ${OUTBOX_DIR} -> ${to.length} chat(s), max ${maxPerHour}/hour`);
+}

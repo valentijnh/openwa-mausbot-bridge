@@ -127,3 +127,10 @@ To add a language, add a block to `MESSAGES` in `bridge.mjs`; keys you leave out
 ## License
 
 MIT, see [LICENSE](LICENSE). open-wa and OpenMausBot have their own licences.
+
+## Letting the bot message you first
+
+By default the bridge only answers. Set `OUTBOX_DIR` to a folder the bot can write to and every `.txt` file
+that appears there is sent to `OUTBOX_TO` (default: all `ALLOWED_NUMBERS`) and moved to `sent/`. Recipients are
+fixed in the env file, never read from the file, and `OUTBOX_MAX_PER_HOUR` caps the volume. The bridge user needs
+write access to the folder, and with the bundled systemd unit the folder must be listed in `ReadWritePaths`.
