@@ -119,10 +119,10 @@ To add a language, add a block to `MESSAGES` in `bridge.mjs`; keys you leave out
 
 ## Limitations
 
-- Only text messages reach the bot; photos, voice notes and documents you send are ignored.
+- Without `INBOX_DIR` only text reaches the bot. With it, photos, documents and voice notes are saved to that folder and the bot gets the path; whether it can read a file type (a voice note, for example) depends on the bot. In a group a file needs a caption that starts with the trigger.
 - With an @-mention the bridge cannot tell who was mentioned: a message from an allowed number that starts with a mention of exactly one participant goes to the bot.
-- The bot never messages first; it only answers.
-- An approval the bot needs in the app has to be given in the app.
+- The bot never messages first unless you set `OUTBOX_DIR`.
+- An approval card the bot raises in the app has to be answered in the app. For approvals over WhatsApp see "Approving with a thumbs-up".
 
 ## License
 
@@ -134,3 +134,20 @@ By default the bridge only answers. Set `OUTBOX_DIR` to a folder the bot can wri
 that appears there is sent to `OUTBOX_TO` (default: all `ALLOWED_NUMBERS`) and moved to `sent/`. Recipients are
 fixed in the env file, never read from the file, and `OUTBOX_MAX_PER_HOUR` caps the volume. The bridge user needs
 write access to the folder, and with the bundled systemd unit the folder must be listed in `ReadWritePaths`.
+
+## Approving with a thumbs-up
+
+Set `APPROVAL_DIR` to a folder the bots can write to. Every `.txt` file that appears there is one approval request:
+the bridge posts its text in WhatsApp (to `APPROVAL_TO`, default `OUTBOX_TO`) and waits.
+
+- 👍 from an allowed number approves it, 👎 rejects it. Send the thumb as a reply to the request, or as a plain
+  message when only one request is open in that chat. A long-press reaction is picked up too if the installed
+  open-wa version delivers reactions (5.15 does not).
+- On approval the bridge sends the bot the exact text that was shown, marked as approved by the owner, and posts
+  the bot's answer in the chat. On rejection it tells the bot not to do it.
+- Requests are limited to 6000 characters so they can be read on a phone, expire after `APPROVAL_TTL_HOURS`
+  (default 72) and are capped at `APPROVAL_MAX_PER_HOUR`. Files move to `pending/`, then `approved/`,
+  `rejected/`, `expired/` or `failed/`. Open requests are kept in `APPROVALS_FILE` and survive a restart.
+
+This is an instruction to the bot, not a technical lock: what the bot does with an approved request depends on
+its own instructions and permissions. Only allowed numbers can approve.

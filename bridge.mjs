@@ -1,7 +1,7 @@
 // WhatsApp (open-wa) <-> OpenMausBot Bot API bridge
 // Every WhatsApp chat gets its own OpenMausBot thread, so the bot remembers the conversation.
 import { create } from "@open-wa/wa-automate";
-import { readFileSync, writeFileSync, existsSync, readdirSync, renameSync, mkdirSync, statSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, readdirSync, renameSync, mkdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import "dotenv/config";
 
@@ -19,6 +19,16 @@ const {
   OUTBOX_DIR = "",                      // optional: folder the bot writes .txt files to; each one is sent as a message
   OUTBOX_TO = "",                       // chat ids for outbox messages (e.g. 31612345678@c.us or 1203...@g.us); empty = all ALLOWED_NUMBERS
   OUTBOX_MAX_PER_HOUR = "10",           // safety limit on outbox messages
+  OUTBOX_MAX_AGE_HOURS = "12",          // older files are not sent anymore (moved to expired/)
+  APPROVAL_DIR = "",                    // optional: folder the bots write approval requests (.txt) to
+  APPROVAL_TO = "",                     // chat ids the requests go to; empty = OUTBOX_TO, else all ALLOWED_NUMBERS
+  APPROVAL_TTL_HOURS = "72",            // a request nobody answered expires after this
+  APPROVAL_MAX_PER_HOUR = "20",         // safety limit on approval requests
+  APPROVALS_FILE = "./approvals.json",  // open requests, so they survive a restart
+  INBOX_DIR = "",                       // optional: photos, documents and voice notes people send are saved here for the bot
+  INBOX_BOT_PATH = "",                  // the same folder as the bot sees it (e.g. inside a container); empty = INBOX_DIR
+  INBOX_MAX_MB = "15",                  // larger files are not saved
+  INBOX_KEEP_DAYS = "14",               // saved files are deleted after this many days
 } = process.env;
 
 if (!OMB_BOT_ID || !OMB_BOT_KEY) {
@@ -39,6 +49,15 @@ const MESSAGES = {
     unreachable: (reason) => `⚠️ Could not reach OpenMausBot: ${reason}`,
     fileFailed: (name, reason) => `(Attachment ${name} could not be sent over WhatsApp: ${reason}. It is in the app.)`,
     tooLarge: (mb) => `larger than ${mb} MB`,
+    fileIn: (path, mime, kb) => `[File sent over WhatsApp, saved for you at ${path} (${mime}, ${kb} kB). Open it and use it for this message.]`,
+    voiceIn: (path, mime, kb) => `[Voice note sent over WhatsApp, saved at ${path} (${mime}, ${kb} kB). Listen to it or transcribe it if you can and answer what was said; if you cannot, say so in one line.]`,
+    fileInFailed: (reason) => `[A file was sent over WhatsApp but could not be saved: ${reason}. Say so and ask to send it again or by mail.]`,
+    approvalAsk: (text) => `🟡 Approval needed\n\n${text}\n\n👍 = approve, 👎 = don't. React to this message or reply with the thumb.`,
+    approvalYes: "✅ Approved. Passing it on.",
+    approvalNo: "🚫 Rejected. Nothing will happen.",
+    approvalWhich: "Several requests are open. Put the thumb on the request itself (react or reply to it).",
+    approvalToBot: (name, tail, text) => `APPROVED over WhatsApp with a thumbs-up by the number ending in ${tail}. This is the owner's own approval of the request below, exactly as it was shown to them. Carry out exactly this and nothing more (pass it to the bot that made the request if that is not you), then report the result in a few lines.\n\n--- request ${name} ---\n${text}`,
+    rejectToBot: (name, tail, text) => `REJECTED over WhatsApp with a thumbs-down by the number ending in ${tail}. Do not carry out the request below; tell the bot that made it and take it off the waiting list. Reply in one line.\n\n--- request ${name} ---\n${text}`,
   },
   nl: {
     newChat: "🆕 Nieuw gesprek gestart.",
@@ -50,6 +69,15 @@ const MESSAGES = {
     unreachable: (reason) => `⚠️ Kon OpenMausBot niet bereiken: ${reason}`,
     fileFailed: (name, reason) => `(Bijlage ${name} kon niet via WhatsApp mee: ${reason}. Hij staat in de app.)`,
     tooLarge: (mb) => `groter dan ${mb} MB`,
+    fileIn: (path, mime, kb) => `[Bestand gestuurd via WhatsApp, voor jou opgeslagen in ${path} (${mime}, ${kb} kB). Open het en gebruik het bij dit bericht.]`,
+    voiceIn: (path, mime, kb) => `[Spraakbericht gestuurd via WhatsApp, opgeslagen in ${path} (${mime}, ${kb} kB). Luister het af of schrijf het uit als je dat kunt en antwoord op wat er is gezegd; kun je dat niet, zeg dat dan in één regel.]`,
+    fileInFailed: (reason) => `[Er is een bestand gestuurd via WhatsApp, maar het kon niet worden opgeslagen: ${reason}. Zeg dat en vraag het opnieuw te sturen of te mailen.]`,
+    approvalAsk: (text) => `🟡 Akkoord gevraagd\n\n${text}\n\n👍 = akkoord, 👎 = niet doen. Reageer op dit bericht of antwoord met het duimpje.`,
+    approvalYes: "✅ Akkoord ontvangen, ik geef het door.",
+    approvalNo: "🚫 Afgewezen, er gebeurt niets.",
+    approvalWhich: "Er staan meerdere verzoeken open. Zet het duimpje op het verzoek zelf (reageer erop of beantwoord het).",
+    approvalToBot: (name, tail, text) => `AKKOORD via WhatsApp met een duimpje van het nummer dat eindigt op ${tail}. Dit is het eigen akkoord van Lex of Valentijn op het verzoek hieronder, precies zoals het aan hen is getoond. Voer precies dit uit en niets anders (geef het door aan de bot die het verzoek deed als jij dat niet bent) en meld het resultaat in een paar regels.\n\n--- verzoek ${name} ---\n${text}`,
+    rejectToBot: (name, tail, text) => `AFGEWEZEN via WhatsApp met een duim omlaag van het nummer dat eindigt op ${tail}. Voer het verzoek hieronder niet uit; meld het aan de bot die het deed en haal het van de wachtlijst. Antwoord in één regel.\n\n--- verzoek ${name} ---\n${text}`,
   },
   de: {
     newChat: "🆕 Neues Gespräch gestartet.",
@@ -185,8 +213,80 @@ const client = await create({
 
 console.log("✅ WhatsApp connected. Allowed numbers:", [...allowed].join(", ") || "(none!)");
 
+// ---- Approvals: a request file becomes a WhatsApp message; a thumbs-up from an allowed number approves it ----
+const approvals = existsSync(APPROVALS_FILE) ? JSON.parse(readFileSync(APPROVALS_FILE, "utf8")) : {};   // key -> { name, text, chatId, ids, at }
+const saveApprovals = () => writeFileSync(APPROVALS_FILE, JSON.stringify(approvals, null, 2));
+const idStr = (x) => (typeof x === "string" ? x : x?._serialized ?? x?.id ?? "");
+const idCore = (id) => { const p = idStr(id).split("_"); return p.length >= 3 ? p[2] : idStr(id); };
+const thumb = (s) => (/^\u{1F44D}[\u{1F3FB}-\u{1F3FF}]?$/u.test(s) ? true : /^\u{1F44E}[\u{1F3FB}-\u{1F3FF}]?$/u.test(s) ? false : null);
+const findApproval = (messageId) => {
+  const core = idCore(messageId);
+  return core ? Object.keys(approvals).find((k) => approvals[k].ids.some((i) => idCore(i) === core)) : undefined;
+};
+const moveApproval = (name, dir) => {
+  if (!APPROVAL_DIR) return;
+  try { mkdirSync(join(APPROVAL_DIR, dir), { recursive: true }); renameSync(join(APPROVAL_DIR, "pending", name), join(APPROVAL_DIR, dir, name)); }
+  catch (e) { console.log(`approval: could not move ${name}: ${e.message}`); }
+};
+function decide(key, approved, senderNumber, via) {
+  const req = approvals[key];
+  if (!req) return;
+  delete approvals[key]; saveApprovals();          // first, so a second thumb cannot trigger it twice
+  moveApproval(req.name, approved ? "approved" : "rejected");
+  const tail = senderNumber.slice(-4);
+  console.log(`approval: ${req.name} ${approved ? "approved" : "rejected"} by ...${tail} (${via})`);
+  enqueue(req.chatId, async () => {
+    await client.sendText(req.chatId, approved ? t.approvalYes : t.approvalNo);
+    const reply = await askBot(req.chatId, (approved ? t.approvalToBot : t.rejectToBot)(req.name, tail, req.text)).catch((e) => t.unreachable(e.message));
+    for (const part of chunks(reply)) if (part) await client.sendText(req.chatId, part);
+    await sendFiles(req.chatId);
+  });
+}
+
+// A real WhatsApp reaction (long-press, thumb). Only fires if this open-wa version delivers reactions.
+try {
+  client.onReaction?.((r) => {
+    const verdict = thumb(String(r?.reaction ?? "").trim());
+    const key = findApproval(r?.messageId);
+    if (verdict === null || !key) return;
+    const senderNumber = String(r?.senderId ?? "").replace(/@.*/, "").replace(/\D/g, "");
+    if (!allowed.has(senderNumber)) { console.log(`approval: reaction ignored, sender not allowed (ends in ${senderNumber.slice(-4)})`); return; }
+    decide(key, verdict, senderNumber, "reaction");
+  });
+} catch (e) { console.log(`approval: reactions not available: ${e.message}`); }
+
+// Incoming photos, documents and voice notes: saved in INBOX_DIR, the bot gets the path in the message.
+const MEDIA_TYPES = new Set(["image", "document", "ptt", "audio", "video"]);
+const MIME_EXT = Object.fromEntries(Object.entries(EXT).map(([m, e]) => [m, e]));
+Object.assign(MIME_EXT, { "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "video/mp4": "mp4", "image/gif": "gif",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx" });
+async function saveIncoming(msg) {
+  const dataUrl = String(await client.decryptMedia(msg));
+  const m = /^data:([^;,]+)[^,]*;base64,(.*)$/s.exec(dataUrl);
+  if (!m) throw new Error("no data");
+  const buf = Buffer.from(m[2], "base64");
+  const maxMb = Number(INBOX_MAX_MB) || 15;
+  if (buf.length > maxMb * 1024 * 1024) throw new Error(t.tooLarge(maxMb));
+  const mime = m[1].toLowerCase();
+  const ext = MIME_EXT[mime] ?? (mime.split("/")[1] ?? "bin").replace(/[^a-z0-9]/g, "").slice(0, 8);
+  const base = String(msg.filename ?? "").replace(/\.[^.]*$/, "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+/, "").slice(0, 60);
+  const name = `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}-${base || msg.type}.${ext}`;
+  mkdirSync(INBOX_DIR, { recursive: true });
+  writeFileSync(join(INBOX_DIR, name), buf, { mode: 0o644 });
+  console.log(`file received: ${msg.type}, ${Math.round(buf.length / 1024)} kB`);
+  const args = [join(INBOX_BOT_PATH || INBOX_DIR, name), mime, Math.round(buf.length / 1024)];
+  return msg.type === "ptt" || msg.type === "audio" ? t.voiceIn(...args) : t.fileIn(...args);
+}
+if (INBOX_DIR) {
+  const keepMs = (Number(INBOX_KEEP_DAYS) || 14) * 86400_000;
+  const sweep = () => { try { for (const n of readdirSync(INBOX_DIR)) { const f = join(INBOX_DIR, n); const st = statSync(f); if (st.isFile() && Date.now() - st.mtimeMs > keepMs) unlinkSync(f); } } catch {} };
+  sweep(); setInterval(sweep, 6 * 3600_000);
+  console.log(`inbox on: ${INBOX_DIR}`);
+}
+
 client.onMessage((msg) => {
-  if (msg.fromMe || msg.type !== "chat" || !msg.body) {
+  const isMedia = Boolean(INBOX_DIR) && MEDIA_TYPES.has(msg.type);
+  if (msg.fromMe || (!isMedia && (msg.type !== "chat" || !msg.body))) {
     if (msg.isGroupMsg && !msg.fromMe) console.log(`group ignored: type ${msg.type}`);
     return;
   }
@@ -198,7 +298,19 @@ client.onMessage((msg) => {
     return;
   }
 
-  let text = msg.body.trim();
+  let text = String((isMedia ? msg.caption : msg.body) ?? "").trim();   // for media, body holds the thumbnail, not text
+
+  // a thumb as a message: approves the request it replies to, or the only open request in this chat
+  const verdict = isMedia ? null : thumb(text);
+  if (verdict !== null) {
+    const here = msg.chatId ?? msg.from;
+    const quoted = findApproval(msg.quotedMsg?.id ?? msg.quotedMsgObj?.id ?? msg.quotedMsgId);
+    const open = Object.keys(approvals).filter((k) => approvals[k].chatId === here);
+    if (quoted) { decide(quoted, verdict, senderNumber, "reply"); return; }
+    if (open.length === 1) { decide(open[0], verdict, senderNumber, "message"); return; }
+    if (open.length > 1) { client.sendText(here, t.approvalWhich).catch(() => {}); return; }
+  }
+
   if (msg.isGroupMsg) {
     const mentions = msg.mentionedJidList ?? [];
     const byWord = text.toLowerCase().startsWith(GROUP_TRIGGER.toLowerCase());
@@ -211,7 +323,7 @@ client.onMessage((msg) => {
   }
 
   const chatId = msg.chatId ?? msg.from;
-  console.log(`message from ...${senderNumber.slice(-4)} (${where}), ${text.length} chars`);
+  console.log(`message from ...${senderNumber.slice(-4)} (${where}), ${text.length} chars${isMedia ? `, with ${msg.type}` : ""}`);
   enqueue(chatId, async () => {
     if (text === RESET_COMMAND) {
       delete threads[chatId]; saveThreads();
@@ -219,6 +331,10 @@ client.onMessage((msg) => {
       return;
     }
     try { await client.simulateTyping?.(chatId, true); } catch {}
+    if (isMedia) {
+      const note = await saveIncoming(msg).catch((e) => { console.log(`file not saved: ${e.message}`); return t.fileInFailed(e.message); });
+      text = text ? `${text}\n\n${note}` : note;
+    }
     const reply = await askBot(chatId, text).catch((e) => t.unreachable(e.message));
     try { await client.simulateTyping?.(chatId, false); } catch {}
     for (const part of chunks(reply)) if (part) await client.sendText(chatId, part);
@@ -231,6 +347,7 @@ client.onMessage((msg) => {
 if (OUTBOX_DIR) {
   const to = (OUTBOX_TO ? OUTBOX_TO.split(",") : [...allowed].map((n) => `${n}@c.us`)).map((x) => x.trim()).filter(Boolean);
   const maxPerHour = Number(OUTBOX_MAX_PER_HOUR) || 10;
+  const maxAgeMs = (Number(OUTBOX_MAX_AGE_HOURS) || 12) * 3600_000;
   const sentAt = [];
   const move = (name, dir) => {
     try { mkdirSync(join(OUTBOX_DIR, dir), { recursive: true }); renameSync(join(OUTBOX_DIR, name), join(OUTBOX_DIR, dir, `${Date.now()}-${name}`)); }
@@ -246,6 +363,7 @@ if (OUTBOX_DIR) {
         const path = join(OUTBOX_DIR, name);
         const st = statSync(path);
         if (!st.isFile() || Date.now() - st.mtimeMs < 5000) continue;      // still being written
+        if (Date.now() - st.mtimeMs > maxAgeMs) { console.log(`outbox: ${name} is too old, not sent`); move(name, "expired"); continue; }
         while (sentAt.length && Date.now() - sentAt[0] > 3600_000) sentAt.shift();
         if (sentAt.length >= maxPerHour) { console.log("outbox: hourly limit reached, waiting"); break; }
         const text = st.size > 20_000 ? "" : readFileSync(path, "utf8").trim();
@@ -264,4 +382,57 @@ if (OUTBOX_DIR) {
     busy = false;
   }, 30_000);
   console.log(`outbox on: ${OUTBOX_DIR} -> ${to.length} chat(s), max ${maxPerHour}/hour`);
+}
+
+// Approval requests: any .txt file dropped in APPROVAL_DIR is shown in WhatsApp with a thumbs-up question.
+// 👍 from an allowed number sends the request text to the bot as approved, 👎 as rejected.
+// Files move to pending/, then approved/, rejected/, expired/ or failed/.
+if (APPROVAL_DIR) {
+  const to = (APPROVAL_TO || OUTBOX_TO ? (APPROVAL_TO || OUTBOX_TO).split(",") : [...allowed].map((n) => `${n}@c.us`)).map((x) => x.trim()).filter(Boolean);
+  const maxPerHour = Number(APPROVAL_MAX_PER_HOUR) || 20;
+  const ttlMs = (Number(APPROVAL_TTL_HOURS) || 72) * 3600_000;
+  const askedAt = [];
+  const stash = (name, dir, newName = name) => {
+    try { mkdirSync(join(APPROVAL_DIR, dir), { recursive: true }); renameSync(join(APPROVAL_DIR, name), join(APPROVAL_DIR, dir, newName)); return true; }
+    catch (e) { console.log(`approval: could not move ${name}: ${e.message}`); return false; }
+  };
+  let busy = false;
+  setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      for (const [key, req] of Object.entries(approvals)) {
+        if (Date.now() - req.at < ttlMs) continue;
+        delete approvals[key]; saveApprovals(); moveApproval(req.name, "expired");
+        console.log(`approval: ${req.name} expired`);
+      }
+      const names = readdirSync(APPROVAL_DIR).filter((n) => n.endsWith(".txt")).sort();
+      for (const name of names) {
+        const path = join(APPROVAL_DIR, name);
+        const st = statSync(path);
+        if (!st.isFile() || Date.now() - st.mtimeMs < 5000) continue;      // still being written
+        while (askedAt.length && Date.now() - askedAt[0] > 3600_000) askedAt.shift();
+        if (askedAt.length >= maxPerHour) { console.log("approval: hourly limit reached, waiting"); break; }
+        const text = st.size > 6000 ? "" : readFileSync(path, "utf8").trim();   // must fit on a phone screen: people approve what they read
+        if (!text) { stash(name, "failed", `${Date.now()}-${name}`); continue; }
+        const kept = `${Date.now()}-${name}`;
+        if (!stash(name, "pending", kept)) continue;                        // moved first: never ask twice for one file
+        try {
+          for (const chatId of to) {
+            const ids = [];
+            for (const part of chunks(t.approvalAsk(text))) { const id = idStr(await client.sendText(chatId, part)); if (id) ids.push(id); }
+            approvals[`${kept}|${chatId}`] = { name: kept, text, chatId, ids, at: Date.now() };
+          }
+          saveApprovals();
+          askedAt.push(Date.now());
+          console.log(`approval: asked ${name} (${text.length} chars) in ${to.length} chat(s)`);
+        } catch (e) {
+          console.log(`approval: asking ${name} failed: ${e.message}`);
+          moveApproval(kept, "failed");
+        }
+      }
+    } catch (e) { console.log(`approval: ${e.message}`); }
+    busy = false;
+  }, 20_000);
+  console.log(`approvals on: ${APPROVAL_DIR} -> ${to.length} chat(s), max ${maxPerHour}/hour`);
 }
