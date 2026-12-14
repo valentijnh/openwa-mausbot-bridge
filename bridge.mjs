@@ -32,6 +32,7 @@ const {
   INBOX_KEEP_DAYS = "14",               // saved files are deleted after this many days
   STT_CMD = "",                         // optional: a program that gets the path of a voice note and prints what was said
   STT_TIMEOUT_SEC = "180",              // the transcript is dropped when the program takes longer
+  STOP_CMD = "",                        // optional: emergency stop. "STOP" from an allowed number runs `STOP_CMD stop`, "START" runs `STOP_CMD start`
 } = process.env;
 
 if (!OMB_BOT_ID || !OMB_BOT_KEY) {
@@ -144,6 +145,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // attachments of the latest reply per chat (pdf, image), fetched through the Bot API
 const replyFiles = new Map();
 const MAX_FILE_MB = 15;
+const MEDIA = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp", mp4: "video/mp4", gif: "image/gif" };
 const EXT = { "application/pdf": "pdf", "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "text/plain": "txt", "text/markdown": "md", "text/csv": "csv", "application/zip": "zip" };
 
 async function sendFiles(chatId) {
@@ -233,11 +235,12 @@ const moveApproval = (name, dir) => {
   try { mkdirSync(join(APPROVAL_DIR, dir), { recursive: true }); renameSync(join(APPROVAL_DIR, "pending", name), join(APPROVAL_DIR, dir, name)); }
   catch (e) { console.log(`approval: could not move ${name}: ${e.message}`); }
 };
+const moveRequest = (req, dir) => { moveApproval(req.name, dir); for (const m of req.media ?? []) moveApproval(m, dir); };
 function decide(key, approved, senderNumber, via) {
   const req = approvals[key];
   if (!req) return;
   delete approvals[key]; saveApprovals();          // first, so a second thumb cannot trigger it twice
-  moveApproval(req.name, approved ? "approved" : "rejected");
+  if (!Object.values(approvals).some((r) => r.name === req.name)) moveRequest(req, approved ? "approved" : "rejected");
   const tail = senderNumber.slice(-4);
   console.log(`approval: ${req.name} ${approved ? "approved" : "rejected"} by ...${tail} (${via})`);
   enqueue(req.chatId, async () => {
@@ -330,6 +333,18 @@ client.onMessage((msg) => {
   }
 
   let text = String((isMedia ? msg.caption : msg.body) ?? "").trim();   // for media, body holds the thumbnail, not text
+
+  // emergency stop: works in every chat, also in groups without the trigger word
+  const word = isMedia ? "" : text.toLowerCase().replace(/[.!]+$/, "");
+  if (STOP_CMD && ["stop", "noodstop", "start"].includes(word)) {
+    const here = msg.chatId ?? msg.from;
+    const [cmd, ...args] = STOP_CMD.split(" ");
+    console.log(`emergency ${word === "start" ? "start" : "stop"} by ...${senderNumber.slice(-4)}`);
+    execFile(cmd, [...args, word === "start" ? "start" : "stop"], { timeout: 120_000 }, (err, out) => {
+      client.sendText(here, String(out || "").trim() || `${word}: ${err ? err.message : "done"}`).catch(() => {});
+    });
+    return;
+  }
 
   // a thumb as a message: approves the request it replies to, or the only open request in this chat
   const verdict = isMedia ? null : thumb(text);
@@ -441,7 +456,8 @@ if (APPROVAL_DIR) {
     try {
       for (const [key, req] of Object.entries(approvals)) {
         if (Date.now() - req.at < ttlMs) continue;
-        delete approvals[key]; saveApprovals(); moveApproval(req.name, "expired");
+        delete approvals[key]; saveApprovals();
+        if (!Object.values(approvals).some((r) => r.name === req.name)) moveRequest(req, "expired");
         console.log(`approval: ${req.name} expired`);
       }
       const names = readdirSync(APPROVAL_DIR).filter((n) => n.endsWith(".txt")).sort();
@@ -453,20 +469,32 @@ if (APPROVAL_DIR) {
         if (askedAt.length >= maxPerHour) { console.log("approval: hourly limit reached, waiting"); break; }
         const text = st.size > 6000 ? "" : readFileSync(path, "utf8").trim();   // must fit on a phone screen: people approve what they read
         if (!text) { stash(name, "failed", `${Date.now()}-${name}`); continue; }
-        const kept = `${Date.now()}-${name}`;
+        const stamp = Date.now();
+        const kept = `${stamp}-${name}`;
+        // pictures or videos that belong to the request: same name start, e.g. 2026-12-15-ad.txt + 2026-12-15-ad-1.jpg
+        const base = name.slice(0, -4);
+        const mediaNames = readdirSync(APPROVAL_DIR).filter((n) => n !== name && n.startsWith(base) && MEDIA[n.split(".").pop().toLowerCase()]).sort().slice(0, 6);
         if (!stash(name, "pending", kept)) continue;                        // moved first: never ask twice for one file
+        const media = [];
+        for (const n of mediaNames) if (stash(n, "pending", `${stamp}-${n}`)) media.push(`${stamp}-${n}`);
         try {
           for (const chatId of to) {
             const ids = [];
+            for (const m of media) {
+              const buf = readFileSync(join(APPROVAL_DIR, "pending", m));
+              if (buf.length > MAX_FILE_MB * 1024 * 1024) { console.log(`approval: ${m} too large, not sent`); continue; }
+              const id = idStr(await client.sendFile(chatId, `data:${MEDIA[m.split(".").pop().toLowerCase()]};base64,${buf.toString("base64")}`, m.slice(String(stamp).length + 1), {}));
+              if (id) ids.push(id);
+            }
             for (const part of chunks(t.approvalAsk(text))) { const id = idStr(await client.sendText(chatId, part)); if (id) ids.push(id); }
-            approvals[`${kept}|${chatId}`] = { name: kept, text, chatId, ids, at: Date.now() };
+            approvals[`${kept}|${chatId}`] = { name: kept, text, chatId, ids, media, at: Date.now() };
           }
           saveApprovals();
           askedAt.push(Date.now());
-          console.log(`approval: asked ${name} (${text.length} chars) in ${to.length} chat(s)`);
+          console.log(`approval: asked ${name} (${text.length} chars, ${media.length} media) in ${to.length} chat(s)`);
         } catch (e) {
           console.log(`approval: asking ${name} failed: ${e.message}`);
-          moveApproval(kept, "failed");
+          moveRequest({ name: kept, media }, "failed");
         }
       }
     } catch (e) { console.log(`approval: ${e.message}`); }
