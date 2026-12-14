@@ -149,5 +149,18 @@ the bridge posts its text in WhatsApp (to `APPROVAL_TO`, default `OUTBOX_TO`) an
   (default 72) and are capped at `APPROVAL_MAX_PER_HOUR`. Files move to `pending/`, then `approved/`,
   `rejected/`, `expired/` or `failed/`. Open requests are kept in `APPROVALS_FILE` and survive a restart.
 
+- Pictures or videos can come with a request (to approve an ad, for example): put `.jpg`, `.png`, `.webp`,
+  `.gif` or `.mp4` files whose names start like the `.txt` file (`2026-12-15-ad.txt` with `2026-12-15-ad-1.jpg`)
+  in the folder first, and the `.txt` last. The bridge sends the pictures first, then the question; a thumb on
+  either counts. At most 6 files of 15 MB each.
+
+## Emergency stop
+
+Set `STOP_CMD` to a program that stops your bots (for example, by pausing their scheduled routines). When an
+allowed number sends exactly `STOP` (or `noodstop`) in any chat the bridge reads, including a group without
+the trigger, the bridge runs `STOP_CMD stop`; `START` runs `STOP_CMD start`. Whatever the program prints is
+posted back in the chat. The bundled systemd unit sets `NoNewPrivileges`, so the program cannot use `sudo`;
+let it hand the request to a root-owned systemd path unit instead.
+
 This is an instruction to the bot, not a technical lock: what the bot does with an approved request depends on
 its own instructions and permissions. Only allowed numbers can approve.
