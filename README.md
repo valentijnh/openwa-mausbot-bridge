@@ -119,7 +119,7 @@ To add a language, add a block to `MESSAGES` in `bridge.mjs`; keys you leave out
 
 ## Limitations
 
-- Without `INBOX_DIR` only text reaches the bot. With it, photos, documents and voice notes are saved to that folder and the bot gets the path; whether it can read a file type (a voice note, for example) depends on the bot. In a group a file needs a caption that starts with the trigger.
+- Without `INBOX_DIR` only text reaches the bot. With it, photos, documents and voice notes are saved to that folder and the bot gets the path; whether it can read a file type (a voice note, for example) depends on the bot. In a group a file needs a caption that starts with the trigger. With `STT_CMD` (a program that prints what is said in an audio file, such as a local Whisper script) a voice note reaches the bot as text; in a group a voice note is for the bot when its name (the trigger without `@`) is among the first words spoken.
 - With an @-mention the bridge cannot tell who was mentioned: a message from an allowed number that starts with a mention of exactly one participant goes to the bot.
 - The bot never messages first unless you set `OUTBOX_DIR`.
 - An approval card the bot raises in the app has to be answered in the app. For approvals over WhatsApp see "Approving with a thumbs-up".

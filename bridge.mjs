@@ -3,6 +3,7 @@
 import { create } from "@open-wa/wa-automate";
 import { readFileSync, writeFileSync, existsSync, readdirSync, renameSync, mkdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { execFile } from "node:child_process";
 import "dotenv/config";
 
 const {
@@ -29,6 +30,8 @@ const {
   INBOX_BOT_PATH = "",                  // the same folder as the bot sees it (e.g. inside a container); empty = INBOX_DIR
   INBOX_MAX_MB = "15",                  // larger files are not saved
   INBOX_KEEP_DAYS = "14",               // saved files are deleted after this many days
+  STT_CMD = "",                         // optional: a program that gets the path of a voice note and prints what was said
+  STT_TIMEOUT_SEC = "180",              // the transcript is dropped when the program takes longer
 } = process.env;
 
 if (!OMB_BOT_ID || !OMB_BOT_KEY) {
@@ -51,6 +54,7 @@ const MESSAGES = {
     tooLarge: (mb) => `larger than ${mb} MB`,
     fileIn: (path, mime, kb) => `[File sent over WhatsApp, saved for you at ${path} (${mime}, ${kb} kB). Open it and use it for this message.]`,
     voiceIn: (path, mime, kb) => `[Voice note sent over WhatsApp, saved at ${path} (${mime}, ${kb} kB). Listen to it or transcribe it if you can and answer what was said; if you cannot, say so in one line.]`,
+    voiceText: (said) => `[Voice note over WhatsApp, written out by the bridge; a word may be misheard, so ask when a name, amount or date is unclear:]\n${said}`,
     fileInFailed: (reason) => `[A file was sent over WhatsApp but could not be saved: ${reason}. Say so and ask to send it again or by mail.]`,
     approvalAsk: (text) => `🟡 Approval needed\n\n${text}\n\n👍 = approve, 👎 = don't. React to this message or reply with the thumb.`,
     approvalYes: "✅ Approved. Passing it on.",
@@ -71,6 +75,7 @@ const MESSAGES = {
     tooLarge: (mb) => `groter dan ${mb} MB`,
     fileIn: (path, mime, kb) => `[Bestand gestuurd via WhatsApp, voor jou opgeslagen in ${path} (${mime}, ${kb} kB). Open het en gebruik het bij dit bericht.]`,
     voiceIn: (path, mime, kb) => `[Spraakbericht gestuurd via WhatsApp, opgeslagen in ${path} (${mime}, ${kb} kB). Luister het af of schrijf het uit als je dat kunt en antwoord op wat er is gezegd; kun je dat niet, zeg dat dan in één regel.]`,
+    voiceText: (said) => `[Spraakbericht via WhatsApp, uitgeschreven door de bridge; een woord kan verkeerd verstaan zijn, dus vraag na als een naam, bedrag of datum onduidelijk is:]\n${said}`,
     fileInFailed: (reason) => `[Er is een bestand gestuurd via WhatsApp, maar het kon niet worden opgeslagen: ${reason}. Zeg dat en vraag het opnieuw te sturen of te mailen.]`,
     approvalAsk: (text) => `🟡 Akkoord gevraagd\n\n${text}\n\n👍 = akkoord, 👎 = niet doen. Reageer op dit bericht of antwoord met het duimpje.`,
     approvalYes: "✅ Akkoord ontvangen, ik geef het door.",
@@ -260,6 +265,27 @@ const MEDIA_TYPES = new Set(["image", "document", "ptt", "audio", "video"]);
 const MIME_EXT = Object.fromEntries(Object.entries(EXT).map(([m, e]) => [m, e]));
 Object.assign(MIME_EXT, { "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "video/mp4": "mp4", "image/gif": "gif",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx" });
+function transcribe(file) {
+  return new Promise((resolve) => {
+    execFile(STT_CMD, [file], { timeout: (Number(STT_TIMEOUT_SEC) || 180) * 1000, maxBuffer: 1 << 20 }, (err, stdout) => {
+      if (err) console.log(`voice note not transcribed: ${String(err.message).split("\n")[0].slice(0, 200)}`);
+      resolve(err ? "" : String(stdout).trim().slice(0, 6000));
+    });
+  });
+}
+// A voice note in a group has no caption: it is for the bot when its name is among the first words spoken.
+const triggerName = GROUP_TRIGGER.replace(/^@/, "").toLowerCase();
+function lev(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return d[a.length][b.length];
+}
+function namedInVoice(said) {
+  const words = said.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter(Boolean).slice(0, 6);
+  return words.some((w) => lev(w, triggerName) <= (triggerName.length >= 6 ? 2 : 1));
+}
 async function saveIncoming(msg) {
   const dataUrl = String(await client.decryptMedia(msg));
   const m = /^data:([^;,]+)[^,]*;base64,(.*)$/s.exec(dataUrl);
@@ -275,7 +301,12 @@ async function saveIncoming(msg) {
   writeFileSync(join(INBOX_DIR, name), buf, { mode: 0o644 });
   console.log(`file received: ${msg.type}, ${Math.round(buf.length / 1024)} kB`);
   const args = [join(INBOX_BOT_PATH || INBOX_DIR, name), mime, Math.round(buf.length / 1024)];
-  return msg.type === "ptt" || msg.type === "audio" ? t.voiceIn(...args) : t.fileIn(...args);
+  if (msg.type !== "ptt" && msg.type !== "audio") return { note: t.fileIn(...args) };
+  if (STT_CMD) {
+    const said = await transcribe(join(INBOX_DIR, name));
+    if (said) { console.log(`voice note transcribed, ${said.length} chars`); return { note: t.voiceText(said), said, file: join(INBOX_DIR, name) }; }
+  }
+  return { note: t.voiceIn(...args), said: "", file: join(INBOX_DIR, name) };
 }
 if (INBOX_DIR) {
   const keepMs = (Number(INBOX_KEEP_DAYS) || 14) * 86400_000;
@@ -311,7 +342,8 @@ client.onMessage((msg) => {
     if (open.length > 1) { client.sendText(here, t.approvalWhich).catch(() => {}); return; }
   }
 
-  if (msg.isGroupMsg) {
+  const groupVoice = msg.isGroupMsg && isMedia && msg.type === "ptt" && Boolean(STT_CMD) && groupsOn;
+  if (msg.isGroupMsg && !groupVoice) {
     const mentions = msg.mentionedJidList ?? [];
     const byWord = text.toLowerCase().startsWith(GROUP_TRIGGER.toLowerCase());
     const byMention = /^@\S+/.test(text) && mentions.length === 1;   // a real WhatsApp mention of exactly one participant
@@ -330,9 +362,15 @@ client.onMessage((msg) => {
       await client.sendText(chatId, t.newChat);
       return;
     }
-    try { await client.simulateTyping?.(chatId, true); } catch {}
+    if (!groupVoice) { try { await client.simulateTyping?.(chatId, true); } catch {} }
     if (isMedia) {
-      const note = await saveIncoming(msg).catch((e) => { console.log(`file not saved: ${e.message}`); return t.fileInFailed(e.message); });
+      const { note, said, file } = await saveIncoming(msg).catch((e) => { console.log(`file not saved: ${e.message}`); return { note: t.fileInFailed(e.message) }; });
+      if (groupVoice && !(said && namedInVoice(said))) {
+        console.log("group ignored: voice note without the bot's name");
+        try { if (file) unlinkSync(file); } catch {}
+        try { await client.simulateTyping?.(chatId, false); } catch {}
+        return;
+      }
       text = text ? `${text}\n\n${note}` : note;
     }
     const reply = await askBot(chatId, text).catch((e) => t.unreachable(e.message));
